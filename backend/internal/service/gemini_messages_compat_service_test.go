@@ -1,6 +1,8 @@
 package service
 
 import (
+	"bytes"
+	"context"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -14,6 +16,265 @@ import (
 	"github.com/gin-gonic/gin"
 	"github.com/stretchr/testify/require"
 )
+
+type rectifierSettingRepoStub struct {
+	value string
+	err   error
+}
+
+func (s *rectifierSettingRepoStub) Get(ctx context.Context, key string) (*Setting, error) {
+	value, err := s.GetValue(ctx, key)
+	if err != nil {
+		return nil, err
+	}
+	return &Setting{Key: key, Value: value}, nil
+}
+
+func (s *rectifierSettingRepoStub) GetValue(_ context.Context, key string) (string, error) {
+	if key != SettingKeyRectifierSettings {
+		return "", ErrSettingNotFound
+	}
+	if s.err != nil {
+		return "", s.err
+	}
+	if s.value == "" {
+		return "", ErrSettingNotFound
+	}
+	return s.value, nil
+}
+
+func (s *rectifierSettingRepoStub) Set(context.Context, string, string) error {
+	panic("unexpected Set call")
+}
+
+func (s *rectifierSettingRepoStub) GetMultiple(context.Context, []string) (map[string]string, error) {
+	panic("unexpected GetMultiple call")
+}
+
+func (s *rectifierSettingRepoStub) SetMultiple(context.Context, map[string]string) error {
+	panic("unexpected SetMultiple call")
+}
+
+func (s *rectifierSettingRepoStub) GetAll(context.Context) (map[string]string, error) {
+	panic("unexpected GetAll call")
+}
+
+func (s *rectifierSettingRepoStub) Delete(context.Context, string) error {
+	panic("unexpected Delete call")
+}
+
+func newGeminiNativeTestService(upstream HTTPUpstream, settingRepo SettingRepository) *GeminiMessagesCompatService {
+	var settingService *SettingService
+	if settingRepo != nil {
+		settingService = NewSettingService(settingRepo, &config.Config{
+			Gateway: config.GatewayConfig{MaxLineSize: defaultMaxLineSize},
+		})
+	}
+	return &GeminiMessagesCompatService{
+		httpUpstream:   upstream,
+		cfg:            &config.Config{Gateway: config.GatewayConfig{MaxLineSize: defaultMaxLineSize}},
+		settingService: settingService,
+	}
+}
+
+func newGeminiNativeTestAccount() *Account {
+	return &Account{
+		ID:          42,
+		Name:        "gemini-native-test",
+		Platform:    PlatformGemini,
+		Type:        AccountTypeAPIKey,
+		Status:      StatusActive,
+		Concurrency: 1,
+		Credentials: map[string]any{
+			"api_key": "test-key",
+		},
+	}
+}
+
+func nativeGeminiBodyWithThoughtSignature() []byte {
+	body, _ := json.Marshal(map[string]any{
+		"contents": []map[string]any{
+			{"role": "user", "parts": []map[string]any{{"text": "hello"}}},
+			{"role": "model", "parts": []map[string]any{{"text": "thinking", "thought": true, "thoughtSignature": "sig_bad_1"}}},
+			{"role": "model", "parts": []map[string]any{{"functionCall": map[string]any{"name": "toolA", "args": map[string]any{"x": 1}}, "thoughtSignature": "sig_bad_2"}}},
+		},
+	})
+	return body
+}
+
+func nativeGeminiBodyWithoutThoughtSignature() []byte {
+	body, _ := json.Marshal(map[string]any{
+		"contents": []map[string]any{
+			{"role": "user", "parts": []map[string]any{{"text": "hello"}}},
+			{"role": "model", "parts": []map[string]any{{"text": "plain text"}}},
+		},
+	})
+	return body
+}
+
+func TestGeminiMessagesCompatService_ForwardNative_RetriesCorruptedThoughtSignature(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	writer := httptest.NewRecorder()
+	c, _ := gin.CreateTestContext(writer)
+
+	body := nativeGeminiBodyWithThoughtSignature()
+	c.Request = httptest.NewRequest(http.MethodPost, "/v1beta/models/gemini-3-flash-preview:generateContent", bytes.NewReader(body))
+
+	upstream := &queuedHTTPUpstreamStub{
+		responses: []*http.Response{
+			{
+				StatusCode: http.StatusBadRequest,
+				Header: http.Header{
+					"Content-Type": []string{"application/json"},
+					"X-Request-Id": []string{"req-native-sig-1"},
+				},
+				Body: io.NopCloser(strings.NewReader(`{"error":{"code":400,"message":"Corrupted thought signature.","status":"INVALID_ARGUMENT"}}`)),
+			},
+			{
+				StatusCode: http.StatusOK,
+				Header: http.Header{
+					"Content-Type": []string{"application/json"},
+					"X-Request-Id": []string{"req-native-sig-2"},
+				},
+				Body: io.NopCloser(strings.NewReader(`{"candidates":[{"content":{"parts":[{"text":"ok"}]},"finishReason":"STOP"}],"usageMetadata":{"promptTokenCount":8,"candidatesTokenCount":3}}`)),
+			},
+		},
+	}
+	svc := newGeminiNativeTestService(upstream, &rectifierSettingRepoStub{})
+
+	result, err := svc.ForwardNative(context.Background(), c, newGeminiNativeTestAccount(), "gemini-3-flash-preview", "generateContent", false, body)
+	require.NoError(t, err)
+	require.NotNil(t, result)
+	require.Len(t, upstream.requestBodies, 2, "signature error should trigger exactly one retry")
+
+	firstReq := string(upstream.requestBodies[0])
+	secondReq := string(upstream.requestBodies[1])
+	require.Contains(t, firstReq, `"thoughtSignature":"sig_bad_1"`)
+	require.Contains(t, firstReq, `"thoughtSignature":"sig_bad_2"`)
+	require.Contains(t, secondReq, `"thoughtSignature":"skip_thought_signature_validator"`)
+	require.NotContains(t, secondReq, `"thoughtSignature":"sig_bad_1"`)
+	require.NotContains(t, secondReq, `"thoughtSignature":"sig_bad_2"`)
+
+	rawBody, ok := c.Get(OpsUpstreamRequestBodyKey)
+	require.True(t, ok)
+	lastBody, ok := rawBody.(string)
+	require.True(t, ok)
+	require.Contains(t, lastBody, `"thoughtSignature":"skip_thought_signature_validator"`)
+	require.NotContains(t, lastBody, `"thoughtSignature":"sig_bad_1"`)
+
+	raw, ok := c.Get(OpsUpstreamErrorsKey)
+	require.True(t, ok)
+	events, ok := raw.([]*OpsUpstreamErrorEvent)
+	require.True(t, ok)
+	require.NotEmpty(t, events)
+	require.Equal(t, "signature_error", events[0].Kind)
+}
+
+func TestGeminiMessagesCompatService_ForwardNative_DoesNotRetryWhenRectifierDisabled(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	writer := httptest.NewRecorder()
+	c, _ := gin.CreateTestContext(writer)
+
+	body := nativeGeminiBodyWithThoughtSignature()
+	c.Request = httptest.NewRequest(http.MethodPost, "/v1beta/models/gemini-3-flash-preview:generateContent", bytes.NewReader(body))
+
+	settings, _ := json.Marshal(&RectifierSettings{
+		Enabled:                  true,
+		ThinkingSignatureEnabled: false,
+		ThinkingBudgetEnabled:    true,
+	})
+	upstream := &queuedHTTPUpstreamStub{
+		responses: []*http.Response{
+			{
+				StatusCode: http.StatusBadRequest,
+				Header: http.Header{
+					"Content-Type": []string{"application/json"},
+					"X-Request-Id": []string{"req-native-sig-disabled"},
+				},
+				Body: io.NopCloser(strings.NewReader(`{"error":{"code":400,"message":"Corrupted thought signature.","status":"INVALID_ARGUMENT"}}`)),
+			},
+		},
+	}
+	svc := newGeminiNativeTestService(upstream, &rectifierSettingRepoStub{value: string(settings)})
+
+	result, err := svc.ForwardNative(context.Background(), c, newGeminiNativeTestAccount(), "gemini-3-flash-preview", "generateContent", false, body)
+	require.Nil(t, result)
+	require.Error(t, err)
+	require.Len(t, upstream.requestBodies, 1)
+}
+
+func TestGeminiMessagesCompatService_ForwardNative_RecordsSignatureRetryWhenRetryStillFails(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	writer := httptest.NewRecorder()
+	c, _ := gin.CreateTestContext(writer)
+
+	body := nativeGeminiBodyWithThoughtSignature()
+	c.Request = httptest.NewRequest(http.MethodPost, "/v1beta/models/gemini-3-flash-preview:generateContent", bytes.NewReader(body))
+
+	upstream := &queuedHTTPUpstreamStub{
+		responses: []*http.Response{
+			{
+				StatusCode: http.StatusBadRequest,
+				Header: http.Header{
+					"Content-Type": []string{"application/json"},
+					"X-Request-Id": []string{"req-native-sig-1"},
+				},
+				Body: io.NopCloser(strings.NewReader(`{"error":{"code":400,"message":"Corrupted thought signature.","status":"INVALID_ARGUMENT"}}`)),
+			},
+			{
+				StatusCode: http.StatusBadRequest,
+				Header: http.Header{
+					"Content-Type": []string{"application/json"},
+					"X-Request-Id": []string{"req-native-sig-2"},
+				},
+				Body: io.NopCloser(strings.NewReader(`{"error":{"code":400,"message":"Corrupted thought signature.","status":"INVALID_ARGUMENT"}}`)),
+			},
+		},
+	}
+	svc := newGeminiNativeTestService(upstream, &rectifierSettingRepoStub{})
+
+	result, err := svc.ForwardNative(context.Background(), c, newGeminiNativeTestAccount(), "gemini-3-flash-preview", "generateContent", false, body)
+	require.Nil(t, result)
+	require.Error(t, err)
+	require.Len(t, upstream.requestBodies, 2)
+
+	raw, ok := c.Get(OpsUpstreamErrorsKey)
+	require.True(t, ok)
+	events, ok := raw.([]*OpsUpstreamErrorEvent)
+	require.True(t, ok)
+	require.Len(t, events, 3)
+	require.Equal(t, "signature_error", events[0].Kind)
+	require.Equal(t, "signature_retry", events[1].Kind)
+	require.Equal(t, "http_error", events[2].Kind)
+}
+
+func TestGeminiMessagesCompatService_ForwardNative_DoesNotRetryWithoutThoughtSignature(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	writer := httptest.NewRecorder()
+	c, _ := gin.CreateTestContext(writer)
+
+	body := nativeGeminiBodyWithoutThoughtSignature()
+	c.Request = httptest.NewRequest(http.MethodPost, "/v1beta/models/gemini-3-flash-preview:generateContent", bytes.NewReader(body))
+
+	upstream := &queuedHTTPUpstreamStub{
+		responses: []*http.Response{
+			{
+				StatusCode: http.StatusBadRequest,
+				Header: http.Header{
+					"Content-Type": []string{"application/json"},
+					"X-Request-Id": []string{"req-native-no-sig"},
+				},
+				Body: io.NopCloser(strings.NewReader(`{"error":{"code":400,"message":"Corrupted thought signature.","status":"INVALID_ARGUMENT"}}`)),
+			},
+		},
+	}
+	svc := newGeminiNativeTestService(upstream, &rectifierSettingRepoStub{})
+
+	result, err := svc.ForwardNative(context.Background(), c, newGeminiNativeTestAccount(), "gemini-3-flash-preview", "generateContent", false, body)
+	require.Nil(t, result)
+	require.Error(t, err)
+	require.Len(t, upstream.requestBodies, 1)
+}
 
 // TestConvertClaudeToolsToGeminiTools_CustomType 测试custom类型工具转换
 func TestConvertClaudeToolsToGeminiTools_CustomType(t *testing.T) {
